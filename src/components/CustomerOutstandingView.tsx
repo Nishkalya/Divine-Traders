@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { ERPState } from "../types";
-import { formatINR, getCustomerOutstanding } from "../utils";
+import { formatINR, getCustomerOutstanding, isActiveSaleInvoice } from "../utils";
 import { Landmark, ArrowUpRight, Search, ShieldCheck, Trash2 } from "lucide-react";
 
 interface CustomerOutstandingViewProps {
@@ -54,8 +54,9 @@ export default function CustomerOutstandingView({ state, currentUserEmail, onUpd
   let ageOver90 = 0;
 
   (state.saleInvoices || []).forEach((inv) => {
-    if (inv.status === "Draft") return;
-    const balance = inv.totalAmount;
+    if (!isActiveSaleInvoice(inv) || inv.status === "Paid") return;
+    const balance = Math.max(0, inv.totalAmount - (inv.paidAmount || 0));
+    if (balance <= 0.01) return;
     const invDate = new Date(inv.date);
     const diffTime = Math.abs(Date.now() - invDate.getTime());
     const diffDays = Math.ceil(diffTime / (1000 * 60 * 60 * 24));
@@ -149,9 +150,9 @@ export default function CustomerOutstandingView({ state, currentUserEmail, onUpd
                 {filteredCustomers.map((c) => {
                   const outstanding = getCustomerOutstanding(c.id, state);
                   
-                  // Compute individual customer stats
+                  // Compute individual customer stats (active invoices only)
                   const salesTotal = state.saleInvoices
-                    .filter((inv) => inv.customerId === c.id)
+                    .filter((inv) => inv.customerId === c.id && isActiveSaleInvoice(inv))
                     .reduce((sum, inv) => sum + inv.totalAmount, 0);
 
                   return (

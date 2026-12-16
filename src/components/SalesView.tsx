@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from "react";
 import { ERPState, SaleInvoice, Party, Item, SaleInvoiceItem, StockMovement, LedgerEntry } from "../types";
-import { formatINR, formatDate, convertQuantity, getConversionFactor, exportToCsv, numberToIndianWords, safeConfirm, safeAlert } from "../utils";
+import { formatINR, formatDate, convertQuantity, getConversionFactor, exportToCsv, numberToIndianWords, safeConfirm, safeAlert, reconcileCustomerInvoices, isPaymentLinkedToInvoice, isActiveSaleInvoice } from "../utils";
 import { isWarehouseAllowed, getAllowedWarehouses } from "../utils/warehouseAuth";
 import { downloadDocumentPDF } from "../utils/pdfGenerator";
 import { INITIAL_COMPANY_PROFILE } from "../data";
@@ -617,7 +617,8 @@ export default function SalesView({
       ? state.ledger
       : state.ledger.filter((le) => le.referenceId !== targetId && le.referenceId !== targetNo);
 
-    const updatedInvoices = state.saleInvoices.filter((i) => i.id !== targetId && i.invoiceNumber !== targetNo);
+    const remainingInvoices = state.saleInvoices.filter((i) => i.id !== targetId && i.invoiceNumber !== targetNo);
+    const updatedInvoices = reconcileCustomerInvoices(inv.customerId, remainingInvoices, state.payments);
 
     const updatedState: ERPState = {
       ...state,
@@ -944,13 +945,22 @@ export default function SalesView({
   };
 
   const handleReceivePaymentRow = (inv: SaleInvoice) => {
+    if (!isActiveSaleInvoice(inv)) {
+      safeAlert(`Cannot record payment for ${inv.status || "inactive"} invoice ${inv.invoiceNumber}. Please post the invoice first.`);
+      return;
+    }
     const pendingAmount = inv.totalAmount - (inv.paidAmount || 0);
+    if (pendingAmount <= 0.01) {
+      safeAlert(`Invoice ${inv.invoiceNumber} is already fully paid.`);
+      return;
+    }
     if (setPaymentsPrefill && setCurrentTab) {
       setPaymentsPrefill({
         customerId: inv.customerId,
         amount: Math.max(0, pendingAmount),
         notes: `Payment receipt against invoice ${inv.invoiceNumber}`,
         invoiceNumber: inv.invoiceNumber,
+        invoiceId: inv.id,
       });
       setCurrentTab("payments");
     } else {
@@ -1133,6 +1143,8 @@ export default function SalesView({
         paymentNumber: nextPaymentNumber,
         date: new Date().toISOString().split("T")[0],
         customerId: inv.customerId,
+        invoiceId: inv.id,
+        invoiceNumber: inv.invoiceNumber,
         amount: pending,
         paymentMethod: "Bank Transfer" as const,
         referenceNumber: `AUTO-${inv.invoiceNumber}`,
@@ -1140,16 +1152,8 @@ export default function SalesView({
         type: "Inbound" as const,
       };
 
-      const updatedInvoices = state.saleInvoices.map((i) => {
-        if (i.id === inv.id) {
-          return {
-            ...i,
-            paidAmount: i.totalAmount,
-            status: "Paid" as const
-          };
-        }
-        return i;
-      });
+      const updatedPayments = [...state.payments, newPayment];
+      const updatedInvoices = reconcileCustomerInvoices(inv.customerId, state.saleInvoices, updatedPayments);
 
       const customerObj = state.parties.find((p) => p.id === inv.customerId);
       const ledgerIdBase = "l-pay-" + Math.random().toString(36).substring(2, 9);
@@ -1181,7 +1185,7 @@ export default function SalesView({
 
       onUpdateState({
         ...state,
-        payments: [...state.payments, newPayment],
+        payments: updatedPayments,
         saleInvoices: updatedInvoices,
         ledger: [...state.ledger, ...newLedgers],
       });
@@ -1222,15 +1226,17 @@ export default function SalesView({
 
       const updatedLedger = state.ledger.filter((le) => le.referenceId !== inv.id);
 
-      const updatedInvoices = state.saleInvoices.map((i) => {
+      const cancelledInvoices = state.saleInvoices.map((i) => {
         if (i.id === inv.id) {
           return {
             ...i,
+            paidAmount: 0,
             status: "Cancelled" as const
           };
         }
         return i;
       });
+      const updatedInvoices = reconcileCustomerInvoices(inv.customerId, cancelledInvoices, state.payments);
 
       onUpdateState({
         ...state,
@@ -1307,9 +1313,14 @@ export default function SalesView({
         }
       ];
 
+      const returnedInvoices = state.saleInvoices.map((i) =>
+        i.id === inv.id ? { ...i, paidAmount: 0, status: "Returned" as const } : i
+      );
+      const updatedInvoices = reconcileCustomerInvoices(inv.customerId, returnedInvoices, state.payments);
+
       onUpdateState({
         ...state,
-        saleInvoices: state.saleInvoices.map((i) => i.id === inv.id ? { ...i, status: "Returned" as any } : i),
+        saleInvoices: updatedInvoices,
         items: updatedItems,
         stockMovements: [...state.stockMovements, ...returnMovements],
         ledger: [...state.ledger, ...newLedgers]
@@ -1495,6 +1506,8 @@ export default function SalesView({
 
     let targetInvoiceId = editingInvoiceId;
     let targetInvoiceNumber = "";
+    let previousCustomerId = "";
+    let originalInvoiceIndex = -1;
     
     let baseInvoices = [...state.saleInvoices];
     let revertedItems = [...state.items];
@@ -1502,9 +1515,11 @@ export default function SalesView({
     let filteredLedgers = [...state.ledger];
 
     if (editingInvoiceId) {
-      const originalInvoice = state.saleInvoices.find(inv => inv.id === editingInvoiceId);
+      originalInvoiceIndex = state.saleInvoices.findIndex(inv => inv.id === editingInvoiceId);
+      const originalInvoice = originalInvoiceIndex !== -1 ? state.saleInvoices[originalInvoiceIndex] : undefined;
       if (originalInvoice) {
         targetInvoiceNumber = originalInvoice.invoiceNumber;
+        previousCustomerId = originalInvoice.customerId;
         if (originalInvoice.status !== "Draft") {
           // 1. Revert original stock levels from its specific warehouse
           originalInvoice.items.forEach((item) => {
@@ -1683,10 +1698,25 @@ export default function SalesView({
       }
     }
 
+    // Insert edited invoice back in its original position, or append new invoice
+    const mergedInvoices = [...baseInvoices];
+    if (editingInvoiceId && originalInvoiceIndex !== -1 && originalInvoiceIndex <= mergedInvoices.length) {
+      mergedInvoices.splice(originalInvoiceIndex, 0, newInvoice);
+    } else {
+      mergedInvoices.push(newInvoice);
+    }
+
+    // Reconcile paidAmount & status against existing customer payments so editing/posting never wipes payment state
+    let reconciledInvoices = reconcileCustomerInvoices(customerId, mergedInvoices, state.payments);
+    if (previousCustomerId && previousCustomerId !== customerId) {
+      reconciledInvoices = reconcileCustomerInvoices(previousCustomerId, reconciledInvoices, state.payments);
+    }
+    const finalNewInvoice = reconciledInvoices.find((i) => i.id === targetInvoiceId) || newInvoice;
+
     // Assemble updated state
     const updatedState: ERPState = {
       ...state,
-      saleInvoices: [...baseInvoices, newInvoice],
+      saleInvoices: reconciledInvoices,
       items: finalItems,
       stockMovements: [...filteredMovements, ...newMovements],
       ledger: [...filteredLedgers, ...newLedgers],
@@ -1695,7 +1725,7 @@ export default function SalesView({
     onUpdateState(updatedState);
     setIsCreating(false);
     setEditingInvoiceId(null);
-    setViewingInvoice(newInvoice);
+    setViewingInvoice(finalNewInvoice);
     
     // Clear states
     setCustomerId("");
@@ -1831,16 +1861,20 @@ export default function SalesView({
       });
     }
 
-    // 5. Commit state updates and refresh viewing invoice
+    // 5. Reconcile against existing customer payments (e.g. advances paid while in Draft) and commit state
+    const postedInvoices = state.saleInvoices.map((i) => (i.id === inv.id ? updatedInvoice : i));
+    const reconciledInvoices = reconcileCustomerInvoices(inv.customerId, postedInvoices, state.payments);
+    const reconciledViewingInvoice = reconciledInvoices.find((i) => i.id === inv.id) || updatedInvoice;
+
     const updatedState: ERPState = {
       ...state,
-      saleInvoices: state.saleInvoices.map((i) => (i.id === inv.id ? updatedInvoice : i)),
+      saleInvoices: reconciledInvoices,
       items: updatedItems,
       stockMovements: [...state.stockMovements, ...newMovements],
       ledger: [...state.ledger, ...newLedgers],
     };
     onUpdateState(updatedState);
-    setViewingInvoice(updatedInvoice);
+    setViewingInvoice(reconciledViewingInvoice);
     alert(`Invoice ${inv.invoiceNumber} successfully posted and ledger updated.`);
   };
 
@@ -2511,10 +2545,27 @@ export default function SalesView({
                     {/* Customer Info & Amount Summary Card */}
                     {(() => {
                       const customer = state.parties.find((p) => p.id === viewingInvoice.customerId);
-                      const isPaid = viewingInvoice.status === "Paid";
-                      const isPending = viewingInvoice.status === "Pending" || viewingInvoice.status === "Draft" || !isPaid;
-                      const statusText = isPaid ? "paid" : "pending";
-                      const statusColor = isPaid ? "text-emerald-600" : "text-red-600";
+                      const paidAmt = viewingInvoice.paidAmount || 0;
+                      const dueAmt = Math.max(0, viewingInvoice.totalAmount - paidAmt);
+                      const isPaid = viewingInvoice.status === "Paid" || (isActiveSaleInvoice(viewingInvoice) && viewingInvoice.totalAmount > 0 && dueAmt <= 0.01);
+                      const statusText = isPaid
+                        ? "paid"
+                        : viewingInvoice.status === "Partial"
+                        ? `partial (${formatINR(dueAmt)} due)`
+                        : viewingInvoice.status === "Cancelled"
+                        ? "cancelled"
+                        : viewingInvoice.status === "Returned"
+                        ? "returned"
+                        : viewingInvoice.status === "Draft"
+                        ? "draft"
+                        : "pending";
+                      const statusColor = isPaid
+                        ? "text-emerald-600"
+                        : viewingInvoice.status === "Partial"
+                        ? "text-blue-600"
+                        : viewingInvoice.status === "Draft" || viewingInvoice.status === "Returned"
+                        ? "text-amber-600"
+                        : "text-red-600";
 
                       return (
                         <div className="bg-slate-50/90 rounded-2xl p-3 sm:p-5 border border-slate-200/80 shadow-2xs flex flex-col sm:flex-row justify-between items-start gap-4">
@@ -2698,17 +2749,32 @@ export default function SalesView({
                       );
                     })()}
 
-                    {/* Customer Payment History Card */}
+                    {/* Invoice Payment History Card */}
                     {(() => {
-                      const customerPayments = (state.payments || []).filter(
+                      const allCustomerPayments = (state.payments || []).filter(
                         (p) => p.customerId === viewingInvoice.customerId && (p.type === "Inbound" || !p.type)
                       );
-                      if (customerPayments.length === 0) return null;
+                      const invoicePayments = allCustomerPayments.filter((p) =>
+                        isPaymentLinkedToInvoice(p, viewingInvoice)
+                      );
+                      const hasAppliedGeneralCredit =
+                        invoicePayments.length === 0 && (viewingInvoice.paidAmount || 0) > 0 && allCustomerPayments.length > 0;
+                      const displayedPayments = invoicePayments.length > 0
+                        ? invoicePayments
+                        : hasAppliedGeneralCredit
+                        ? allCustomerPayments.filter(
+                            (p) => !state.saleInvoices.some((other) => other.id !== viewingInvoice.id && isPaymentLinkedToInvoice(p, other))
+                          )
+                        : [];
+
+                      if (displayedPayments.length === 0) return null;
 
                       return (
                         <div className="bg-slate-50/80 rounded-xl p-3 sm:p-4 border border-slate-200/80 space-y-2">
                           <h4 className="text-xs font-black text-slate-800 uppercase tracking-wider">
-                            Payment History & Received By Representative
+                            {invoicePayments.length > 0
+                              ? `Payment History for ${viewingInvoice.invoiceNumber}`
+                              : "Customer Account Payments (Applied to Balance)"}
                           </h4>
                           <div className="overflow-x-auto">
                             <table className="w-full text-left text-[11px] border-collapse">
@@ -2722,7 +2788,7 @@ export default function SalesView({
                                 </tr>
                               </thead>
                               <tbody className="divide-y divide-slate-100 font-medium text-slate-700">
-                                {customerPayments.map((p) => (
+                                {displayedPayments.map((p) => (
                                   <tr key={p.id}>
                                     <td className="py-1 px-2 font-bold font-mono text-slate-900">{p.paymentNumber}</td>
                                     <td className="py-1 px-2">{p.date}</td>
@@ -2933,8 +2999,8 @@ export default function SalesView({
                     const totalGst = inv.cgst + inv.sgst + inv.igst;
                     const isNonGst = inv.invoiceNumber.startsWith("DIVI-NG") || inv.invoiceNumber.startsWith("DIVI-Z");
                     const paid = inv.paidAmount || 0;
-                    const balance = Math.max(0, inv.totalAmount - paid);
-                    const isUnpaidOrPartial = inv.status !== "Paid" && inv.status !== "Cancelled" && balance > 0;
+                    const balance = isActiveSaleInvoice(inv) ? Math.max(0, inv.totalAmount - paid) : 0;
+                    const isUnpaidOrPartial = isActiveSaleInvoice(inv) && inv.status !== "Paid" && balance > 0.01;
 
                     return (
                       <tr key={inv.id} className="hover:bg-slate-50/70 transition-colors border-b border-slate-100 h-[64px]">
@@ -3014,7 +3080,7 @@ export default function SalesView({
                               ? "bg-teal-100 text-teal-800"
                               : inv.status === "Partial"
                               ? "bg-blue-100 text-blue-800"
-                              : inv.status === "Cancelled"
+                              : inv.status === "Cancelled" || inv.status === "Returned"
                               ? "bg-rose-100 text-rose-800"
                               : "bg-emerald-100 text-emerald-800"
                           }`}>
@@ -3149,13 +3215,13 @@ export default function SalesView({
             <div className="bg-white p-3.5 rounded-2xl border border-slate-200/60 shadow-2xs flex flex-col justify-between">
               <span className="text-[10px] text-slate-400 font-extrabold uppercase tracking-wider block">Total Paid Amount</span>
               <span className="text-base font-black text-teal-600 tracking-tight mt-1.5 block">
-                {formatINR(filteredInvoices.reduce((sum, i) => sum + (i.paidAmount || 0), 0))}
+                {formatINR(filteredInvoices.filter(isActiveSaleInvoice).reduce((sum, i) => sum + (i.paidAmount || 0), 0))}
               </span>
             </div>
             <div className="bg-white p-3.5 rounded-2xl border border-slate-200/60 shadow-2xs flex flex-col justify-between">
               <span className="text-[10px] text-slate-400 font-extrabold uppercase tracking-wider block">Total Outstanding</span>
               <span className="text-base font-black text-amber-600 tracking-tight mt-1.5 block">
-                {formatINR(Math.max(0, filteredInvoices.reduce((sum, i) => sum + (i.totalAmount - (i.paidAmount || 0)), 0)))}
+                {formatINR(Math.max(0, filteredInvoices.filter(isActiveSaleInvoice).reduce((sum, i) => sum + Math.max(0, i.totalAmount - (i.paidAmount || 0)), 0)))}
               </span>
             </div>
             <div className="bg-white p-3.5 rounded-2xl border border-slate-200/60 shadow-2xs flex flex-col justify-between">

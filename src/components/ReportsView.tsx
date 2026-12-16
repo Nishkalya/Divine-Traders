@@ -1,6 +1,6 @@
 import React, { useState, useMemo } from "react";
 import { ERPState } from "../types";
-import { formatINR, safeConfirm } from "../utils";
+import { formatINR, safeConfirm, isActiveSaleInvoice } from "../utils";
 import { isWarehouseAllowed, getAllowedWarehouses } from "../utils/warehouseAuth";
 import { 
   TrendingUp, 
@@ -220,12 +220,12 @@ export default function ReportsView({ state, currentUserEmail, onUpdateState }: 
   // --- CALCULATE P&L ---
   // Revenue (Taxable Value of Sales excluding tax)
   const totalRevenue = authorizedInvoices
-    .filter((inv) => inv.status !== "Draft")
+    .filter(isActiveSaleInvoice)
     .reduce((sum, inv) => sum + inv.subtotal, 0);
 
   const getRepStats = (repName: string) => {
     const repInvoices = authorizedInvoices.filter((inv) => {
-      if (inv.status === "Draft") return false;
+      if (!isActiveSaleInvoice(inv)) return false;
       const currentAssignee = inv.assignee || state.salesAssigneeName || "Vishal Kumar";
       return currentAssignee.toLowerCase() === repName.toLowerCase();
     });
@@ -241,7 +241,7 @@ export default function ReportsView({ state, currentUserEmail, onUpdateState }: 
   // COGS (Items sold count * Standard Purchase Price)
   let totalCogs = 0;
   authorizedInvoices.forEach((inv) => {
-    if (inv.status === "Draft") return;
+    if (!isActiveSaleInvoice(inv)) return;
     inv.items.forEach((line) => {
       const dbItem = state.items.find((i) => i.id === line.itemId);
       const purchasePrice = dbItem ? dbItem.purchasePrice : 0;
@@ -271,7 +271,7 @@ export default function ReportsView({ state, currentUserEmail, onUpdateState }: 
 
   // --- CALCULATE GST FOR OPERATIONAL REPORT ---
   const totalSalesTaxCollected = authorizedInvoices
-    .filter((inv) => inv.status !== "Draft")
+    .filter(isActiveSaleInvoice)
     .reduce((sum, inv) => sum + (inv.cgst + inv.sgst + inv.igst), 0);
   const totalPurchaseITCRecouped = authorizedBills.reduce((sum, b) => sum + (b.cgst + b.sgst + b.igst), 0);
   const netGstPayable = totalSalesTaxCollected - totalPurchaseITCRecouped;
@@ -939,26 +939,26 @@ export default function ReportsView({ state, currentUserEmail, onUpdateState }: 
                 <div className="flex items-center justify-between pb-3 border-b border-slate-100">
                   <span className="font-bold text-xs text-slate-400 uppercase tracking-wider">1. Sales &amp; Receivables</span>
                   <span className="text-[10px] bg-indigo-50 text-indigo-700 px-2 py-0.5 rounded-full font-bold">
-                    {state.saleInvoices.filter(i => i.status !== "Draft").length} Posted
+                    {state.saleInvoices.filter(isActiveSaleInvoice).length} Active
                   </span>
                 </div>
                 <div className="mt-4 space-y-2">
                   <div className="flex justify-between text-xs">
                     <span className="text-slate-500">Total Turn-over (Gross):</span>
-                    <strong className="font-mono text-slate-800">{formatINR(state.saleInvoices.filter(i => i.status !== "Draft").reduce((sum, inv) => sum + inv.totalAmount, 0))}</strong>
+                    <strong className="font-mono text-slate-800">{formatINR(state.saleInvoices.filter(isActiveSaleInvoice).reduce((sum, inv) => sum + inv.totalAmount, 0))}</strong>
                   </div>
                   <div className="flex justify-between text-xs">
                     <span className="text-slate-500">Taxable Subtotal:</span>
-                    <strong className="font-mono text-slate-800">{formatINR(state.saleInvoices.filter(i => i.status !== "Draft").reduce((sum, inv) => sum + inv.subtotal, 0))}</strong>
+                    <strong className="font-mono text-slate-800">{formatINR(state.saleInvoices.filter(isActiveSaleInvoice).reduce((sum, inv) => sum + inv.subtotal, 0))}</strong>
                   </div>
                   <div className="flex justify-between text-xs">
                     <span className="text-slate-500">GST Collected:</span>
-                    <strong className="font-mono text-indigo-700">{formatINR(state.saleInvoices.filter(i => i.status !== "Draft").reduce((sum, inv) => sum + (inv.cgst + inv.sgst + inv.igst), 0))}</strong>
+                    <strong className="font-mono text-indigo-700">{formatINR(state.saleInvoices.filter(isActiveSaleInvoice).reduce((sum, inv) => sum + (inv.cgst + inv.sgst + inv.igst), 0))}</strong>
                   </div>
                 </div>
               </div>
               <div className="mt-4 pt-3 border-t border-slate-100 flex justify-between items-center text-[10px] text-slate-400">
-                <span>Posted: {state.saleInvoices.filter(i => i.status === "Posted").length}</span>
+                <span>Active / Paid: {state.saleInvoices.filter(isActiveSaleInvoice).length}</span>
                 <span>Draft Invoices: {state.saleInvoices.filter(i => i.status === "Draft").length}</span>
               </div>
             </div>
@@ -1680,9 +1680,9 @@ export default function ReportsView({ state, currentUserEmail, onUpdateState }: 
           return assigned.trim().toLowerCase() === repNameLower;
         });
 
-        const postedInvoices = repAllInvoices.filter(i => i.status === "Posted");
+        const postedInvoices = repAllInvoices.filter(isActiveSaleInvoice);
         const draftInvoices = repAllInvoices.filter(i => i.status === "Draft");
-        const cancelledInvoices = repAllInvoices.filter(i => i.status === "Cancelled");
+        const cancelledInvoices = repAllInvoices.filter(i => i.status === "Cancelled" || i.status === "Returned");
 
         const totalRepTaxable = postedInvoices.reduce((sum, i) => sum + i.subtotal, 0);
         const totalRepGross = postedInvoices.reduce((sum, i) => sum + i.totalAmount, 0);
@@ -1885,9 +1885,13 @@ export default function ReportsView({ state, currentUserEmail, onUpdateState }: 
                               </td>
                               <td className="p-3 text-center">
                                 <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                                  inv.status === "Posted" 
+                                  inv.status === "Paid"
+                                    ? "bg-teal-100 text-teal-800"
+                                    : inv.status === "Partial"
+                                    ? "bg-blue-100 text-blue-800"
+                                    : inv.status === "Posted" 
                                     ? "bg-emerald-100 text-emerald-800" 
-                                    : inv.status === "Cancelled" 
+                                    : inv.status === "Cancelled" || inv.status === "Returned"
                                     ? "bg-rose-100 text-rose-800"
                                     : "bg-amber-100 text-amber-800"
                                 }`}>

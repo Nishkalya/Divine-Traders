@@ -1,6 +1,6 @@
 import React, { useState, useRef, useMemo } from "react";
 import { ERPState, Payment, Party, PurchaseBill, SaleInvoice, LedgerEntry, UserActivityLog } from "../types";
-import { formatINR, formatDate, getVendorOutstanding, getCustomerOutstanding, numberToIndianWords } from "../utils";
+import { formatINR, formatDate, getVendorOutstanding, getCustomerOutstanding, numberToIndianWords, reconcileCustomerInvoices, reconcileVendorBills, isActiveSaleInvoice, safeConfirm } from "../utils";
 import { isWarehouseAllowed } from "../utils/warehouseAuth";
 import { downloadDocumentPDF } from "../utils/pdfGenerator";
 import { INITIAL_COMPANY_PROFILE } from "../data";
@@ -10,7 +10,7 @@ interface PaymentsViewProps {
   state: ERPState;
   currentUserEmail?: string;
   onUpdateState: (newState: ERPState) => void;
-  prefill?: { customerId: string; amount: number; notes: string; invoiceNumber: string } | null;
+  prefill?: { customerId: string; amount: number; notes: string; invoiceNumber: string; invoiceId?: string } | null;
   clearPrefill?: () => void;
 }
 
@@ -58,6 +58,10 @@ export default function PaymentsView({ state, currentUserEmail, onUpdateState, p
   const [vendorId, setVendorId] = useState("");
   const [customerId, setCustomerId] = useState("");
   const [partnerId, setPartnerId] = useState("");
+  const [linkedInvoiceId, setLinkedInvoiceId] = useState("");
+  const [linkedInvoiceNumber, setLinkedInvoiceNumber] = useState("");
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const submittingRef = useRef(false);
   const [receivedBy, setReceivedBy] = useState(state.salesAssigneeName || "Vishal Kumar");
   const [isCustomRep, setIsCustomRep] = useState(false);
   const [amount, setAmount] = useState(0);
@@ -122,6 +126,8 @@ export default function PaymentsView({ state, currentUserEmail, onUpdateState, p
       setEditingPayment(null);
       setPaymentType("Inbound");
       setCustomerId(prefill.customerId);
+      setLinkedInvoiceId(prefill.invoiceId || "");
+      setLinkedInvoiceNumber(prefill.invoiceNumber || "");
       setAmount(prefill.amount);
       setNotes(prefill.notes);
       setReferenceNumber(prefill.invoiceNumber);
@@ -185,6 +191,8 @@ export default function PaymentsView({ state, currentUserEmail, onUpdateState, p
 
   const handleCustomerChange = (cId: string) => {
     setCustomerId(cId);
+    setLinkedInvoiceId("");
+    setLinkedInvoiceNumber("");
     // Auto-populate outstanding balance to help user receive
     const outstanding = getCustomerOutstanding(cId, state);
     setAmount(Math.max(0, outstanding));
@@ -201,6 +209,8 @@ export default function PaymentsView({ state, currentUserEmail, onUpdateState, p
     setVendorId(payment.vendorId || "");
     setCustomerId(payment.customerId || "");
     setPartnerId(payment.partnerId || "");
+    setLinkedInvoiceId(payment.invoiceId || "");
+    setLinkedInvoiceNumber(payment.invoiceNumber || "");
     setPaymentType(payment.type || (payment.customerId ? "Inbound" : payment.partnerId ? "PartnerInbound" : "Outward"));
     setIsCreating(true);
   };
@@ -233,90 +243,13 @@ export default function PaymentsView({ state, currentUserEmail, onUpdateState, p
     let updatedBills = state.purchaseBills;
 
     if (payment.customerId) {
-      // Revert Customer Payment
-      const customerId = payment.customerId;
-
-      const otherCustomerPayments = updatedPayments
-        .filter((p) => p.customerId === customerId)
-        .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-
-      const otherInvoices = state.saleInvoices.filter((inv) => inv.customerId !== customerId);
-      const customerInvoicesToAllocate = state.saleInvoices
-        .filter((inv) => inv.customerId === customerId)
-        .map((inv) => {
-          if (inv.status === "Draft") {
-            return inv;
-          }
-          return {
-            ...inv,
-            paidAmount: 0,
-            status: "Posted" as const,
-          };
-        })
-        .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-
-      otherCustomerPayments.forEach((pay) => {
-        let cashRemaining = pay.amount;
-        for (let i = 0; i < customerInvoicesToAllocate.length; i++) {
-          const inv = customerInvoicesToAllocate[i];
-          if (inv.status === "Draft") continue;
-          const invPaidAmount = inv.paidAmount || 0;
-          const invOutstanding = inv.totalAmount - invPaidAmount;
-          if (invOutstanding > 0 && cashRemaining > 0) {
-            if (cashRemaining >= invOutstanding) {
-              cashRemaining -= invOutstanding;
-              inv.paidAmount = inv.totalAmount;
-              inv.status = "Paid";
-            } else {
-              inv.paidAmount = invPaidAmount + cashRemaining;
-              cashRemaining = 0;
-              inv.status = "Partial";
-            }
-          }
-        }
-      });
-
-      updatedInvoices = [...otherInvoices, ...customerInvoicesToAllocate];
+      // Revert Customer Payment & reconcile active customer invoices (preserving Draft/Cancelled/Returned)
+      updatedInvoices = reconcileCustomerInvoices(payment.customerId, state.saleInvoices, updatedPayments);
     }
 
     if (payment.vendorId) {
-      // Revert Vendor Payment
-      const vendorId = payment.vendorId;
-
-      const otherVendorPayments = updatedPayments
-        .filter((p) => p.vendorId === vendorId)
-        .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-
-      const otherBills = state.purchaseBills.filter((b) => b.vendorId !== vendorId);
-      const vendorBillsToAllocate = state.purchaseBills
-        .filter((b) => b.vendorId === vendorId)
-        .map((b) => ({
-          ...b,
-          paidAmount: 0,
-          status: "Unpaid" as "Unpaid" | "Partially Paid" | "Paid",
-        }))
-        .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-
-      otherVendorPayments.forEach((pay) => {
-        let cashRemaining = pay.amount;
-        for (let i = 0; i < vendorBillsToAllocate.length; i++) {
-          const b = vendorBillsToAllocate[i];
-          const billOutstanding = b.totalAmount - b.paidAmount;
-          if (billOutstanding > 0 && cashRemaining > 0) {
-            if (cashRemaining >= billOutstanding) {
-              cashRemaining -= billOutstanding;
-              b.paidAmount = b.totalAmount;
-              b.status = "Paid";
-            } else {
-              b.paidAmount += cashRemaining;
-              cashRemaining = 0;
-              b.status = "Partially Paid";
-            }
-          }
-        }
-      });
-
-      updatedBills = [...otherBills, ...vendorBillsToAllocate];
+      // Revert Vendor Payment & reconcile vendor purchase bills
+      updatedBills = reconcileVendorBills(payment.vendorId, state.purchaseBills, updatedPayments);
     }
 
     // Always recalculate Factory Expenses to ensure any expense bill whose payment was deleted is REOPENED!
@@ -356,6 +289,8 @@ export default function PaymentsView({ state, currentUserEmail, onUpdateState, p
 
   const handleSubmitPayment = (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
+
     if (paymentType === "Outward") {
       if (!vendorId) {
         alert("Please select a vendor.");
@@ -387,27 +322,246 @@ export default function PaymentsView({ state, currentUserEmail, onUpdateState, p
       return;
     }
 
-    // Check if editing an existing payment
-    if (editingPayment) {
-      const prevRep = editingPayment.receivedBy || "N/A";
-      const updatedPayments = state.payments.map((p) => {
-        if (p.id === editingPayment.id) {
-          return {
-            ...p,
-            receivedBy,
-            amount,
-            paymentMethod,
-            referenceNumber,
-            date,
-            notes,
-            vendorId: paymentType === "Outward" ? vendorId : undefined,
-            customerId: paymentType === "Inbound" ? customerId : undefined,
-            partnerId: paymentType === "PartnerInbound" ? partnerId : undefined,
-            type: paymentType,
-          };
-        }
-        return p;
+    // Resolve linked invoice for Inbound payments (either explicitly selected or matching referenceNumber)
+    const resolvedTargetInvoice =
+      paymentType === "Inbound"
+        ? (linkedInvoiceId
+            ? state.saleInvoices.find((inv) => inv.id === linkedInvoiceId && inv.customerId === customerId && isActiveSaleInvoice(inv))
+            : state.saleInvoices.find((inv) => {
+                if (inv.customerId !== customerId || !isActiveSaleInvoice(inv)) return false;
+                const invNo = (inv.invoiceNumber || "").trim().toLowerCase();
+                const refLower = referenceNumber.trim().toLowerCase();
+                return invNo && (refLower === invNo || refLower === `auto-${invNo}`);
+              }))
+        : undefined;
+
+    // Duplicate & over-payment protection for newly created payments
+    if (!editingPayment) {
+      const normalizedRef = referenceNumber.trim().toLowerCase();
+      const duplicateMatch = state.payments.find((p) => {
+        const pType = p.type || (p.customerId ? "Inbound" : p.partnerId ? "PartnerInbound" : "Outward");
+        if (pType !== paymentType) return false;
+        const sameParty =
+          paymentType === "Inbound"
+            ? p.customerId === customerId
+            : paymentType === "Outward"
+            ? p.vendorId === vendorId
+            : p.partnerId === partnerId;
+        if (!sameParty) return false;
+        const sameAmount = Math.abs((Number(p.amount) || 0) - amount) < 0.01;
+        const sameDate = p.date === date;
+        const sameRef = (p.referenceNumber || "").trim().toLowerCase() === normalizedRef;
+        const sameInvoice = Boolean(resolvedTargetInvoice && p.invoiceId && p.invoiceId === resolvedTargetInvoice.id);
+        return sameAmount && sameDate && (sameRef || sameInvoice);
       });
+
+      if (duplicateMatch) {
+        if (
+          !safeConfirm(
+            `Possible Duplicate Payment Detected!\n\nPayment ${duplicateMatch.paymentNumber} for ${formatINR(duplicateMatch.amount)} on ${formatDate(duplicateMatch.date)} (Ref: ${duplicateMatch.referenceNumber}) already exists for this account.\n\nClick OK only if this is genuinely a second, separate payment.`
+          )
+        ) {
+          return;
+        }
+      }
+
+      if (resolvedTargetInvoice) {
+        const targetBalance = Math.max(0, resolvedTargetInvoice.totalAmount - (resolvedTargetInvoice.paidAmount || 0));
+        if (resolvedTargetInvoice.status === "Paid" || targetBalance <= 0.01) {
+          if (
+            !safeConfirm(
+              `Invoice ${resolvedTargetInvoice.invoiceNumber} is already marked as Paid.\n\nRecording another payment of ${formatINR(amount)} will create an extra payment entry on this customer's account. Continue anyway?`
+            )
+          ) {
+            return;
+          }
+        }
+      }
+    }
+
+    submittingRef.current = true;
+    setIsSubmitting(true);
+
+    try {
+      // Check if editing an existing payment
+      if (editingPayment) {
+        const prevRep = editingPayment.receivedBy || "N/A";
+        const updatedPaymentRecord: Payment = {
+          ...editingPayment,
+          receivedBy,
+          amount,
+          paymentMethod,
+          referenceNumber,
+          date,
+          notes,
+          vendorId: paymentType === "Outward" ? vendorId : undefined,
+          customerId: paymentType === "Inbound" ? customerId : undefined,
+          partnerId: paymentType === "PartnerInbound" ? partnerId : undefined,
+          invoiceId: paymentType === "Inbound" ? (resolvedTargetInvoice?.id || (editingPayment.customerId === customerId ? editingPayment.invoiceId : undefined)) : undefined,
+          invoiceNumber: paymentType === "Inbound" ? (resolvedTargetInvoice?.invoiceNumber || (editingPayment.customerId === customerId ? editingPayment.invoiceNumber : undefined)) : undefined,
+          type: paymentType,
+        };
+
+        const updatedPayments = state.payments.map((p) => (p.id === editingPayment.id ? updatedPaymentRecord : p));
+
+        // Reconcile affected customer invoices (both previous and new customer if changed)
+        let updatedInvoices = state.saleInvoices;
+        const affectedCustomerIds = new Set<string>();
+        if (editingPayment.customerId) affectedCustomerIds.add(editingPayment.customerId);
+        if (paymentType === "Inbound" && customerId) affectedCustomerIds.add(customerId);
+        affectedCustomerIds.forEach((cid) => {
+          updatedInvoices = reconcileCustomerInvoices(cid, updatedInvoices, updatedPayments);
+        });
+
+        // Reconcile affected vendor purchase bills (both previous and new vendor if changed)
+        let updatedBills = state.purchaseBills;
+        const affectedVendorIds = new Set<string>();
+        if (editingPayment.vendorId) affectedVendorIds.add(editingPayment.vendorId);
+        if (paymentType === "Outward" && vendorId) affectedVendorIds.add(vendorId);
+        affectedVendorIds.forEach((vid) => {
+          updatedBills = reconcileVendorBills(vid, updatedBills, updatedPayments);
+        });
+
+        // Rebuild associated double-entry ledger rows so edits stay in sync with General Ledger
+        const remainingLedger = state.ledger.filter(
+          (l) =>
+            !(
+              l.referenceType === "Payment" &&
+              (l.referenceId === editingPayment.id || l.referenceId === editingPayment.paymentNumber)
+            )
+        );
+        const ledgerIdBase = "l-ed-" + Math.random().toString(36).substring(2, 9);
+        const rebuiltLedgers: LedgerEntry[] = [];
+        if (paymentType === "Outward") {
+          const vendorObj = state.parties.find((p) => p.id === vendorId);
+          rebuiltLedgers.push(
+            {
+              id: `${ledgerIdBase}-a`,
+              date,
+              partyId: vendorId,
+              partyName: vendorObj?.name || "Vendor",
+              type: "Debit",
+              amount,
+              accountType: "Accounts Payable",
+              referenceType: "Payment",
+              referenceId: editingPayment.id,
+              notes: `Payment Out ${editingPayment.paymentNumber} disbursed via ${paymentMethod}`,
+            },
+            {
+              id: `${ledgerIdBase}-b`,
+              date,
+              partyName: paymentMethod === "Cash" ? "Cash Account" : "Bank Account",
+              type: "Credit",
+              amount,
+              accountType: paymentMethod === "Cash" ? "Cash" : "Bank",
+              referenceType: "Payment",
+              referenceId: editingPayment.id,
+              notes: `Disbursement from ${paymentMethod === "Cash" ? "Cash Box" : "HDFC Bank"} - Ref ${referenceNumber}`,
+            }
+          );
+        } else if (paymentType === "Inbound") {
+          const customerObj = state.parties.find((p) => p.id === customerId);
+          rebuiltLedgers.push(
+            {
+              id: `${ledgerIdBase}-a`,
+              date,
+              partyName: paymentMethod === "Cash" ? "Cash Account" : "Bank Account",
+              type: "Debit",
+              amount,
+              accountType: paymentMethod === "Cash" ? "Cash" : "Bank",
+              referenceType: "Payment",
+              referenceId: editingPayment.id,
+              notes: `Receipt to ${paymentMethod === "Cash" ? "Cash Box" : "HDFC Bank"} - Ref ${referenceNumber}`,
+            },
+            {
+              id: `${ledgerIdBase}-b`,
+              date,
+              partyId: customerId,
+              partyName: customerObj?.name || "Customer",
+              type: "Credit",
+              amount,
+              accountType: "Accounts Receivable",
+              referenceType: "Payment",
+              referenceId: editingPayment.id,
+              notes: `Customer Payment Received ${editingPayment.paymentNumber} via ${paymentMethod}`,
+            }
+          );
+        } else if (paymentType === "PartnerInbound") {
+          const partnerObj = fundingPartners.find((p) => p.id === partnerId);
+          const partnerName = partnerObj?.name || "Partner";
+          rebuiltLedgers.push(
+            {
+              id: `${ledgerIdBase}-a`,
+              date,
+              partyName: paymentMethod === "Cash" ? "Cash Account" : "Bank Account",
+              type: "Debit",
+              amount,
+              accountType: paymentMethod === "Cash" ? "Cash" : "Bank",
+              referenceType: "Payment",
+              referenceId: editingPayment.id,
+              notes: `Partner Capital Receipt into ${paymentMethod === "Cash" ? "Cash Box" : "Bank Account"} - Ref ${referenceNumber}`,
+            },
+            {
+              id: `${ledgerIdBase}-b`,
+              date,
+              partyId: partnerId,
+              partyName: `Partner Equity: ${partnerName}`,
+              type: "Credit",
+              amount,
+              accountType: "Cash",
+              referenceType: "Payment",
+              referenceId: editingPayment.id,
+              notes: `Capital Investment Received from Partner ${partnerName} (${editingPayment.paymentNumber})`,
+            }
+          );
+        }
+
+        const auditLog: UserActivityLog = {
+          id: "log-" + Math.random().toString(36).substring(2, 9),
+          timestamp: new Date().toISOString(),
+          userName: "System Admin",
+          userEmail: "admin@erp.com",
+          role: "Admin",
+          action: "Payment Updated",
+          module: "Payment Receiving",
+          details: `Updated Payment ${editingPayment.paymentNumber}. Previous Representative: "${prevRep}", New Representative: "${receivedBy}". Amount: ₹${amount}`,
+          status: "Success",
+        };
+
+        const updatedAssignees = Array.from(
+          new Set([
+            ...(state.salesAssignees || ["Vishal Kumar"]),
+            receivedBy.trim()
+          ].filter(Boolean))
+        );
+
+        onUpdateState({
+          ...state,
+          payments: updatedPayments,
+          saleInvoices: updatedInvoices,
+          purchaseBills: updatedBills,
+          ledger: [...remainingLedger, ...rebuiltLedgers],
+          salesAssignees: updatedAssignees,
+          activityLogs: [auditLog, ...(state.activityLogs || [])],
+        });
+
+        setIsCreating(false);
+        setEditingPayment(null);
+        setVendorId("");
+        setCustomerId("");
+        setPartnerId("");
+        setLinkedInvoiceId("");
+        setLinkedInvoiceNumber("");
+        setAmount(0);
+        setReferenceNumber("");
+        setNotes("");
+        setReceivedBy(state.salesAssigneeName || "Vishal Kumar");
+        setIsCustomRep(false);
+        return;
+      }
+
+      const nextPaymentNumber = `PAY-2026-${String(state.payments.length + 1).padStart(4, "0")}`;
+      const newPaymentId = "pay-" + Math.random().toString(36).substring(2, 9);
 
       const auditLog: UserActivityLog = {
         id: "log-" + Math.random().toString(36).substring(2, 9),
@@ -415,331 +569,237 @@ export default function PaymentsView({ state, currentUserEmail, onUpdateState, p
         userName: "System Admin",
         userEmail: "admin@erp.com",
         role: "Admin",
-        action: "Payment Updated",
+        action: "Payment Created",
         module: "Payment Receiving",
-        details: `Updated Payment ${editingPayment.paymentNumber}. Previous Representative: "${prevRep}", New Representative: "${receivedBy}". Amount: ₹${amount}`,
+        details: `Created Payment ${nextPaymentNumber} for ₹${amount}. Received By Representative: "${receivedBy}".`,
         status: "Success",
       };
 
-      const updatedAssignees = Array.from(
-        new Set([
-          ...(state.salesAssignees || ["Vishal Kumar"]),
-          receivedBy.trim()
-        ].filter(Boolean))
-      );
+      if (paymentType === "Outward") {
+        // Vendor Payment Outward
+        const newPayment: Payment = {
+          id: newPaymentId,
+          paymentNumber: nextPaymentNumber,
+          date,
+          vendorId,
+          amount,
+          paymentMethod,
+          referenceNumber,
+          notes,
+          type: "Outward",
+          receivedBy,
+        };
 
-      onUpdateState({
-        ...state,
-        payments: updatedPayments,
-        salesAssignees: updatedAssignees,
-        activityLogs: [auditLog, ...(state.activityLogs || [])],
-      });
+        const updatedPayments = [...state.payments, newPayment];
+        const updatedBills = reconcileVendorBills(vendorId, state.purchaseBills, updatedPayments);
+
+        // Create Ledger Entries: Accounts Payable Debit, Cash/Bank Credit
+        const vendorObj = state.parties.find((p) => p.id === vendorId)!;
+        const ledgerIdBase = "l-pay-" + Math.random().toString(36).substring(2, 9);
+
+        const newLedgers: LedgerEntry[] = [
+          {
+            id: `${ledgerIdBase}-a`,
+            date,
+            partyId: vendorId,
+            partyName: vendorObj.name,
+            type: "Debit",
+            amount: amount,
+            accountType: "Accounts Payable",
+            referenceType: "Payment",
+            referenceId: newPaymentId,
+            notes: `Payment Out ${nextPaymentNumber} disbursed via ${paymentMethod}`,
+          },
+          {
+            id: `${ledgerIdBase}-b`,
+            date,
+            partyName: paymentMethod === "Cash" ? "Cash Account" : "Bank Account",
+            type: "Credit",
+            amount: amount,
+            accountType: paymentMethod === "Cash" ? "Cash" : "Bank",
+            referenceType: "Payment",
+            referenceId: newPaymentId,
+            notes: `Disbursement from ${paymentMethod === "Cash" ? "Cash Box" : "HDFC Bank"} - Ref ${referenceNumber}`,
+          },
+        ];
+
+        const updatedAssignees = Array.from(
+          new Set([
+            ...(state.salesAssignees || ["Vishal Kumar"]),
+            receivedBy.trim()
+          ].filter(Boolean))
+        );
+
+        const updatedState: ERPState = {
+          ...state,
+          payments: updatedPayments,
+          salesAssignees: updatedAssignees,
+          purchaseBills: updatedBills,
+          ledger: [...state.ledger, ...newLedgers],
+          activityLogs: [auditLog, ...(state.activityLogs || [])],
+        };
+
+        onUpdateState(updatedState);
+      } else if (paymentType === "Inbound") {
+        // Customer Payment Inward
+        const newPayment: Payment = {
+          id: newPaymentId,
+          paymentNumber: nextPaymentNumber,
+          date,
+          customerId,
+          invoiceId: resolvedTargetInvoice?.id || undefined,
+          invoiceNumber: resolvedTargetInvoice?.invoiceNumber || undefined,
+          amount,
+          paymentMethod,
+          referenceNumber,
+          notes,
+          type: "Inbound",
+          receivedBy,
+        };
+
+        const updatedPayments = [...state.payments, newPayment];
+        // Reconcile targeted invoice first, then oldest-first FIFO across active invoices (excluding Draft/Cancelled/Returned)
+        const updatedInvoices = reconcileCustomerInvoices(customerId, state.saleInvoices, updatedPayments);
+
+        // Create Ledger Entries: Cash/Bank Debit, Accounts Receivable Credit
+        const customerObj = state.parties.find((p) => p.id === customerId)!;
+        const ledgerIdBase = "l-rec-" + Math.random().toString(36).substring(2, 9);
+
+        const newLedgers: LedgerEntry[] = [
+          {
+            id: `${ledgerIdBase}-a`,
+            date,
+            partyName: paymentMethod === "Cash" ? "Cash Account" : "Bank Account",
+            type: "Debit",
+            amount: amount,
+            accountType: paymentMethod === "Cash" ? "Cash" : "Bank",
+            referenceType: "Payment",
+            referenceId: newPaymentId,
+            notes: `Receipt to ${paymentMethod === "Cash" ? "Cash Box" : "HDFC Bank"} - Ref ${referenceNumber}`,
+          },
+          {
+            id: `${ledgerIdBase}-b`,
+            date,
+            partyId: customerId,
+            partyName: customerObj.name,
+            type: "Credit",
+            amount: amount,
+            accountType: "Accounts Receivable",
+            referenceType: "Payment",
+            referenceId: newPaymentId,
+            notes: `Customer Payment Received ${nextPaymentNumber} via ${paymentMethod}`,
+          },
+        ];
+
+        const updatedAssignees = Array.from(
+          new Set([
+            ...(state.salesAssignees || ["Vishal Kumar"]),
+            receivedBy.trim()
+          ].filter(Boolean))
+        );
+
+        const updatedState: ERPState = {
+          ...state,
+          payments: updatedPayments,
+          salesAssignees: updatedAssignees,
+          saleInvoices: updatedInvoices,
+          ledger: [...state.ledger, ...newLedgers],
+          activityLogs: [auditLog, ...(state.activityLogs || [])],
+        };
+
+        onUpdateState(updatedState);
+      } else if (paymentType === "PartnerInbound") {
+        // Partner Capital Payment Received
+        const partnerObj = fundingPartners.find((p) => p.id === partnerId);
+        const partnerName = partnerObj?.name || "Partner";
+
+        const newPayment: Payment = {
+          id: newPaymentId,
+          paymentNumber: nextPaymentNumber,
+          date,
+          partnerId,
+          amount,
+          paymentMethod,
+          referenceNumber,
+          notes,
+          type: "PartnerInbound",
+          receivedBy,
+        };
+
+        const newFundingTx = {
+          id: "funding-tx-" + Math.random().toString(36).substring(2, 9),
+          date,
+          partnerId: partnerId || (fundingPartners[0]?.id || "partner-1"),
+          amount,
+          paymentMethod,
+          referenceNumber: referenceNumber || `FTX-${Math.floor(100000 + Math.random() * 900000)}`,
+          notes: notes ? `${notes} (Voucher ${nextPaymentNumber})` : `Partner Capital Received (${nextPaymentNumber})`,
+        };
+
+        const ledgerIdBase = "l-prt-" + Math.random().toString(36).substring(2, 9);
+        const newLedgers: LedgerEntry[] = [
+          {
+            id: `${ledgerIdBase}-a`,
+            date,
+            partyName: paymentMethod === "Cash" ? "Cash Account" : "Bank Account",
+            type: "Debit",
+            amount: amount,
+            accountType: paymentMethod === "Cash" ? "Cash" : "Bank",
+            referenceType: "Payment",
+            referenceId: newPaymentId,
+            notes: `Partner Capital Receipt into ${paymentMethod === "Cash" ? "Cash Box" : "Bank Account"} - Ref ${referenceNumber}`,
+          },
+          {
+            id: `${ledgerIdBase}-b`,
+            date,
+            partyId: partnerId,
+            partyName: `Partner Equity: ${partnerName}`,
+            type: "Credit",
+            amount: amount,
+            accountType: "Cash" as const,
+            referenceType: "Payment",
+            referenceId: newPaymentId,
+            notes: `Capital Investment Received from Partner ${partnerName} (${nextPaymentNumber})`,
+          },
+        ];
+
+        const updatedAssignees = Array.from(
+          new Set([
+            ...(state.salesAssignees || ["Vishal Kumar"]),
+            receivedBy.trim()
+          ].filter(Boolean))
+        );
+
+        const updatedState: ERPState = {
+          ...state,
+          payments: [...state.payments, newPayment],
+          salesAssignees: updatedAssignees,
+          fundingTransactions: [newFundingTx, ...(state.fundingTransactions || [])],
+          ledger: [...state.ledger, ...newLedgers],
+          activityLogs: [auditLog, ...(state.activityLogs || [])],
+        };
+
+        onUpdateState(updatedState);
+      }
 
       setIsCreating(false);
       setEditingPayment(null);
+
+      // Reset Form
       setVendorId("");
       setCustomerId("");
       setPartnerId("");
+      setLinkedInvoiceId("");
+      setLinkedInvoiceNumber("");
       setAmount(0);
       setReferenceNumber("");
       setNotes("");
       setReceivedBy(state.salesAssigneeName || "Vishal Kumar");
       setIsCustomRep(false);
-      return;
+    } finally {
+      submittingRef.current = false;
+      setIsSubmitting(false);
     }
-
-    const nextPaymentNumber = `PAY-2026-${String(state.payments.length + 1).padStart(4, "0")}`;
-    const newPaymentId = "pay-" + Math.random().toString(36).substring(2, 9);
-
-    const auditLog: UserActivityLog = {
-      id: "log-" + Math.random().toString(36).substring(2, 9),
-      timestamp: new Date().toISOString(),
-      userName: "System Admin",
-      userEmail: "admin@erp.com",
-      role: "Admin",
-      action: "Payment Created",
-      module: "Payment Receiving",
-      details: `Created Payment ${nextPaymentNumber} for ₹${amount}. Received By Representative: "${receivedBy}".`,
-      status: "Success",
-    };
-
-    if (paymentType === "Outward") {
-      // Vendor Payment Outward
-      const newPayment: Payment = {
-        id: newPaymentId,
-        paymentNumber: nextPaymentNumber,
-        date,
-        vendorId,
-        amount,
-        paymentMethod,
-        referenceNumber,
-        notes,
-        type: "Outward",
-        receivedBy,
-      };
-
-      // Premium Allocator: Allocate payment across vendor's unpaid bills sequentially (oldest first)
-      const vendorBills = state.purchaseBills
-        .filter((b) => b.vendorId === vendorId && b.status !== "Paid")
-        .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-
-      let cashRemaining = amount;
-      const updatedBills = state.purchaseBills.map((b) => {
-        const targetIdx = vendorBills.findIndex((vb) => vb.id === b.id);
-        if (targetIdx !== -1 && cashRemaining > 0) {
-          const billOutstanding = b.totalAmount - b.paidAmount;
-          if (cashRemaining >= billOutstanding) {
-            cashRemaining -= billOutstanding;
-            return {
-              ...b,
-              paidAmount: b.totalAmount,
-              status: "Paid" as const,
-            };
-          } else {
-            const newPaidAmount = b.paidAmount + cashRemaining;
-            cashRemaining = 0;
-            return {
-              ...b,
-              paidAmount: newPaidAmount,
-              status: "Partially Paid" as const,
-            };
-          }
-        }
-        return b;
-      });
-
-      // Create Ledger Entries: Accounts Payable Debit, Cash/Bank Credit
-      const vendorObj = state.parties.find((p) => p.id === vendorId)!;
-      const ledgerIdBase = "l-pay-" + Math.random().toString(36).substring(2, 9);
-
-      const newLedgers: LedgerEntry[] = [
-        {
-          id: `${ledgerIdBase}-a`,
-          date,
-          partyId: vendorId,
-          partyName: vendorObj.name,
-          type: "Debit",
-          amount: amount,
-          accountType: "Accounts Payable",
-          referenceType: "Payment",
-          referenceId: newPaymentId,
-          notes: `Payment Out ${nextPaymentNumber} disbursed via ${paymentMethod}`,
-        },
-        {
-          id: `${ledgerIdBase}-b`,
-          date,
-          partyName: paymentMethod === "Cash" ? "Cash Account" : "Bank Account",
-          type: "Credit",
-          amount: amount,
-          accountType: paymentMethod === "Cash" ? "Cash" : "Bank",
-          referenceType: "Payment",
-          referenceId: newPaymentId,
-          notes: `Disbursement from ${paymentMethod === "Cash" ? "Cash Box" : "HDFC Bank"} - Ref ${referenceNumber}`,
-        },
-      ];
-
-      const updatedAssignees = Array.from(
-        new Set([
-          ...(state.salesAssignees || ["Vishal Kumar"]),
-          receivedBy.trim()
-        ].filter(Boolean))
-      );
-
-      const updatedState: ERPState = {
-        ...state,
-        payments: [...state.payments, newPayment],
-        salesAssignees: updatedAssignees,
-        purchaseBills: updatedBills,
-        ledger: [...state.ledger, ...newLedgers],
-        activityLogs: [auditLog, ...(state.activityLogs || [])],
-      };
-
-      onUpdateState(updatedState);
-    } else if (paymentType === "Inbound") {
-      // Customer Payment Inward
-      const newPayment: Payment = {
-        id: newPaymentId,
-        paymentNumber: nextPaymentNumber,
-        date,
-        customerId,
-        amount,
-        paymentMethod,
-        referenceNumber,
-        notes,
-        type: "Inbound",
-        receivedBy,
-      };
-
-      // Premium Allocator: Allocate payment across customer's unpaid sale invoices sequentially (oldest first)
-      const customerInvoices = state.saleInvoices
-        .filter(
-          (inv) =>
-            inv.customerId === customerId &&
-            inv.status !== "Draft" &&
-            (inv.status || "Posted") !== "Paid"
-        )
-        .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-
-      let cashRemaining = amount;
-      const updatedInvoices = state.saleInvoices.map((inv) => {
-        if (inv.customerId === customerId && inv.status !== "Draft" && cashRemaining > 0) {
-          const invPaidAmount = inv.paidAmount || 0;
-          const invOutstanding = inv.totalAmount - invPaidAmount;
-          if (invOutstanding > 0) {
-            if (cashRemaining >= invOutstanding) {
-              cashRemaining -= invOutstanding;
-              return {
-                ...inv,
-                paidAmount: inv.totalAmount,
-                status: "Paid" as const,
-              };
-            } else {
-              const newPaidAmount = invPaidAmount + cashRemaining;
-              cashRemaining = 0;
-              return {
-                ...inv,
-                paidAmount: newPaidAmount,
-                status: "Partial" as const,
-              };
-            }
-          }
-        }
-        return inv;
-      });
-
-      // Create Ledger Entries: Cash/Bank Debit, Accounts Receivable Credit
-      const customerObj = state.parties.find((p) => p.id === customerId)!;
-      const ledgerIdBase = "l-rec-" + Math.random().toString(36).substring(2, 9);
-
-      const newLedgers: LedgerEntry[] = [
-        {
-          id: `${ledgerIdBase}-a`,
-          date,
-          partyName: paymentMethod === "Cash" ? "Cash Account" : "Bank Account",
-          type: "Debit",
-          amount: amount,
-          accountType: paymentMethod === "Cash" ? "Cash" : "Bank",
-          referenceType: "Payment",
-          referenceId: newPaymentId,
-          notes: `Receipt to ${paymentMethod === "Cash" ? "Cash Box" : "HDFC Bank"} - Ref ${referenceNumber}`,
-        },
-        {
-          id: `${ledgerIdBase}-b`,
-          date,
-          partyId: customerId,
-          partyName: customerObj.name,
-          type: "Credit",
-          amount: amount,
-          accountType: "Accounts Receivable",
-          referenceType: "Payment",
-          referenceId: newPaymentId,
-          notes: `Customer Payment Received ${nextPaymentNumber} via ${paymentMethod}`,
-        },
-      ];
-
-      const updatedAssignees = Array.from(
-        new Set([
-          ...(state.salesAssignees || ["Vishal Kumar"]),
-          receivedBy.trim()
-        ].filter(Boolean))
-      );
-
-      const updatedState: ERPState = {
-        ...state,
-        payments: [...state.payments, newPayment],
-        salesAssignees: updatedAssignees,
-        saleInvoices: updatedInvoices,
-        ledger: [...state.ledger, ...newLedgers],
-        activityLogs: [auditLog, ...(state.activityLogs || [])],
-      };
-
-      onUpdateState(updatedState);
-    } else if (paymentType === "PartnerInbound") {
-      // Partner Capital Payment Received
-      const partnerObj = fundingPartners.find((p) => p.id === partnerId);
-      const partnerName = partnerObj?.name || "Partner";
-
-      const newPayment: Payment = {
-        id: newPaymentId,
-        paymentNumber: nextPaymentNumber,
-        date,
-        partnerId,
-        amount,
-        paymentMethod,
-        referenceNumber,
-        notes,
-        type: "PartnerInbound",
-        receivedBy,
-      };
-
-      const newFundingTx = {
-        id: "funding-tx-" + Math.random().toString(36).substring(2, 9),
-        date,
-        partnerId: partnerId || (fundingPartners[0]?.id || "partner-1"),
-        amount,
-        paymentMethod,
-        referenceNumber: referenceNumber || `FTX-${Math.floor(100000 + Math.random() * 900000)}`,
-        notes: notes ? `${notes} (Voucher ${nextPaymentNumber})` : `Partner Capital Received (${nextPaymentNumber})`,
-      };
-
-      const ledgerIdBase = "l-prt-" + Math.random().toString(36).substring(2, 9);
-      const newLedgers: LedgerEntry[] = [
-        {
-          id: `${ledgerIdBase}-a`,
-          date,
-          partyName: paymentMethod === "Cash" ? "Cash Account" : "Bank Account",
-          type: "Debit",
-          amount: amount,
-          accountType: paymentMethod === "Cash" ? "Cash" : "Bank",
-          referenceType: "Payment",
-          referenceId: newPaymentId,
-          notes: `Partner Capital Receipt into ${paymentMethod === "Cash" ? "Cash Box" : "Bank Account"} - Ref ${referenceNumber}`,
-        },
-        {
-          id: `${ledgerIdBase}-b`,
-          date,
-          partyId: partnerId,
-          partyName: `Partner Equity: ${partnerName}`,
-          type: "Credit",
-          amount: amount,
-          accountType: "Cash" as const,
-          referenceType: "Payment",
-          referenceId: newPaymentId,
-          notes: `Capital Investment Received from Partner ${partnerName} (${nextPaymentNumber})`,
-        },
-      ];
-
-      const updatedAssignees = Array.from(
-        new Set([
-          ...(state.salesAssignees || ["Vishal Kumar"]),
-          receivedBy.trim()
-        ].filter(Boolean))
-      );
-
-      const updatedState: ERPState = {
-        ...state,
-        payments: [...state.payments, newPayment],
-        salesAssignees: updatedAssignees,
-        fundingTransactions: [newFundingTx, ...(state.fundingTransactions || [])],
-        ledger: [...state.ledger, ...newLedgers],
-        activityLogs: [auditLog, ...(state.activityLogs || [])],
-      };
-
-      onUpdateState(updatedState);
-    }
-
-    setIsCreating(false);
-    setEditingPayment(null);
-
-    // Reset Form
-    setVendorId("");
-    setCustomerId("");
-    setPartnerId("");
-    setAmount(0);
-    setReferenceNumber("");
-    setNotes("");
-    setReceivedBy(state.salesAssigneeName || "Vishal Kumar");
-    setIsCustomRep(false);
   };
 
   return (
@@ -857,21 +917,66 @@ export default function PaymentsView({ state, currentUserEmail, onUpdateState, p
                 </select>
               </div>
             ) : paymentType === "Inbound" ? (
-              <div>
-                <label className="block text-xs font-bold text-gray-600 uppercase mb-2">Select Customer *</label>
-                <select
-                  value={customerId}
-                  onChange={(e) => handleCustomerChange(e.target.value)}
-                  required
-                  className="w-full rounded-lg border border-gray-200 p-2.5 text-sm focus:border-emerald-600 focus:outline-none"
-                >
-                  <option value="">-- Choose Customer --</option>
-                  {customers.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.name} (Outstanding: {formatINR(getCustomerOutstanding(c.id, state))})
-                    </option>
-                  ))}
-                </select>
+              <div className="space-y-3">
+                <div>
+                  <label className="block text-xs font-bold text-gray-600 uppercase mb-2">Select Customer *</label>
+                  <select
+                    value={customerId}
+                    onChange={(e) => handleCustomerChange(e.target.value)}
+                    required
+                    className="w-full rounded-lg border border-gray-200 p-2.5 text-sm focus:border-emerald-600 focus:outline-none"
+                  >
+                    <option value="">-- Choose Customer --</option>
+                    {customers.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.name} (Outstanding: {formatINR(getCustomerOutstanding(c.id, state))})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {customerId && (() => {
+                  const eligibleInvoices = state.saleInvoices.filter(
+                    (inv) =>
+                      inv.customerId === customerId &&
+                      isActiveSaleInvoice(inv) &&
+                      (inv.id === linkedInvoiceId || inv.totalAmount - (inv.paidAmount || 0) > 0.01)
+                  );
+                  if (eligibleInvoices.length === 0) return null;
+                  return (
+                    <div>
+                      <label className="block text-[11px] font-bold text-gray-500 uppercase mb-1.5">
+                        Allocate Against Specific Invoice (Optional)
+                      </label>
+                      <select
+                        value={linkedInvoiceId}
+                        onChange={(e) => {
+                          const invId = e.target.value;
+                          setLinkedInvoiceId(invId);
+                          const selectedInv = eligibleInvoices.find((i) => i.id === invId);
+                          if (selectedInv) {
+                            setLinkedInvoiceNumber(selectedInv.invoiceNumber);
+                            const bal = Math.max(0, selectedInv.totalAmount - (selectedInv.paidAmount || 0));
+                            if (bal > 0) setAmount(bal);
+                            if (!referenceNumber) setReferenceNumber(selectedInv.invoiceNumber);
+                          } else {
+                            setLinkedInvoiceNumber("");
+                          }
+                        }}
+                        className="w-full rounded-lg border border-emerald-200 bg-emerald-50/30 p-2 text-xs font-semibold text-gray-800 focus:border-emerald-600 focus:outline-none"
+                      >
+                        <option value="">Auto-allocate to oldest unpaid invoice (FIFO)</option>
+                        {eligibleInvoices.map((inv) => {
+                          const bal = Math.max(0, inv.totalAmount - (inv.paidAmount || 0));
+                          return (
+                            <option key={inv.id} value={inv.id}>
+                              {inv.invoiceNumber} · {formatDate(inv.date)} · Balance {formatINR(bal)} ({inv.status || "Posted"})
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </div>
+                  );
+                })()}
               </div>
             ) : (
               <div>
@@ -1042,6 +1147,8 @@ export default function PaymentsView({ state, currentUserEmail, onUpdateState, p
               onClick={() => {
                 setIsCreating(false);
                 setEditingPayment(null);
+                setLinkedInvoiceId("");
+                setLinkedInvoiceNumber("");
               }}
               className="px-5 py-2.5 bg-gray-100 text-gray-700 rounded-lg text-sm font-semibold hover:bg-gray-200 cursor-pointer"
             >
@@ -1049,9 +1156,12 @@ export default function PaymentsView({ state, currentUserEmail, onUpdateState, p
             </button>
             <button
               type="submit"
-              className="px-6 py-2.5 bg-emerald-800 hover:bg-[#002f1d] text-[#f9f6f0] rounded-lg text-sm font-bold shadow-sm cursor-pointer"
+              disabled={isSubmitting}
+              className="px-6 py-2.5 bg-emerald-800 hover:bg-[#002f1d] disabled:opacity-50 disabled:cursor-not-allowed text-[#f9f6f0] rounded-lg text-sm font-bold shadow-sm cursor-pointer"
             >
-              {editingPayment
+              {isSubmitting
+                ? "Processing..."
+                : editingPayment
                 ? "Update Payment & Representative"
                 : paymentType === "Outward"
                 ? "Post Payment Out & Settle Bills"

@@ -155,6 +155,8 @@ export interface Payment {
   customerId?: string;
   partnerId?: string;
   expenseId?: string;
+  invoiceId?: string;
+  invoiceNumber?: string;
   type?: "Outward" | "Inbound" | "PartnerInbound";
   amount: number;
   paymentMethod: "Cash" | "Bank Transfer" | "Cheque" | "UPI";

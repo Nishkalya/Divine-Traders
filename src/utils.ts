@@ -20,6 +20,256 @@ export function calculateCurrentStock(itemId: string, state: ERPState): number {
 }
 
 /**
+ * Returns true if a sale invoice is active (realized) and eligible for payment allocation & receivables.
+ * Excludes Draft, Cancelled, and Returned invoices.
+ */
+export function isActiveSaleInvoice(inv: SaleInvoice): boolean {
+  return inv.status !== "Draft" && inv.status !== "Cancelled" && inv.status !== "Returned";
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Checks whether a customer payment is explicitly linked to a specific sale invoice
+ * via invoiceId, invoiceNumber, referenceNumber, or an exact token in notes.
+ */
+export function isPaymentLinkedToInvoice(payment: Payment, inv: SaleInvoice): boolean {
+  if (!payment || !inv) return false;
+  if (payment.invoiceId && payment.invoiceId === inv.id) return true;
+
+  const invNo = (inv.invoiceNumber || "").trim();
+  if (!invNo) return false;
+  const invNoLower = invNo.toLowerCase();
+
+  if (payment.invoiceNumber && payment.invoiceNumber.trim().toLowerCase() === invNoLower) {
+    return true;
+  }
+
+  const refLower = (payment.referenceNumber || "").trim().toLowerCase();
+  if (refLower === invNoLower || refLower === `auto-${invNoLower}`) {
+    return true;
+  }
+
+  const notes = (payment.notes || "").trim();
+  if (notes) {
+    const tokenRegex = new RegExp(`(^|[^a-zA-Z0-9-])${escapeRegExp(invNo)}([^a-zA-Z0-9-]|$)`, "i");
+    if (tokenRegex.test(notes)) return true;
+  }
+
+  return false;
+}
+
+/**
+ * Deterministically reconciles all active sale invoices for a single customer against
+ * their inbound payments:
+ *   1. Leaves Draft, Cancelled, and Returned invoices in their respective status (with paidAmount = 0).
+ *   2. Pass 1: Allocates payments directly linked to a specific active invoice first.
+ *   3. Pass 2: Allocates any remaining/unlinked/advance payment cash oldest-first (FIFO by date).
+ *   4. Sets paidAmount and status ("Paid" | "Partial" | "Posted") accurately while preserving array order.
+ */
+export function reconcileCustomerInvoices(
+  customerId: string,
+  saleInvoices: SaleInvoice[],
+  payments: Payment[]
+): SaleInvoice[] {
+  if (!customerId || !Array.isArray(saleInvoices)) return saleInvoices || [];
+
+  const activeInvoices = saleInvoices
+    .map((inv, idx) => ({ inv, idx }))
+    .filter(({ inv }) => inv.customerId === customerId && isActiveSaleInvoice(inv));
+
+  const paidById = new Map<string, number>();
+  activeInvoices.forEach(({ inv }) => paidById.set(inv.id, 0));
+
+  const customerPayments = (payments || [])
+    .map((p, idx) => ({ p, idx }))
+    .filter(({ p }) => p.customerId === customerId && (p.type === "Inbound" || !p.type) && (Number(p.amount) || 0) > 0)
+    .sort((a, b) => {
+      const timeA = new Date(a.p.date || 0).getTime() || 0;
+      const timeB = new Date(b.p.date || 0).getTime() || 0;
+      return timeA !== timeB ? timeA - timeB : a.idx - b.idx;
+    })
+    .map(({ p }) => ({
+      payment: p,
+      remaining: Math.max(0, Number(p.amount) || 0),
+    }));
+
+  // Pass 1: Direct invoice-targeted allocation
+  for (const entry of customerPayments) {
+    if (entry.remaining <= 0.001) continue;
+    const { payment } = entry;
+
+    let targetInv: SaleInvoice | undefined;
+    if (payment.invoiceId) {
+      targetInv = activeInvoices.find(({ inv }) => inv.id === payment.invoiceId)?.inv;
+    }
+    if (!targetInv && payment.invoiceNumber) {
+      const targetNo = payment.invoiceNumber.trim().toLowerCase();
+      targetInv = activeInvoices.find(({ inv }) => (inv.invoiceNumber || "").trim().toLowerCase() === targetNo)?.inv;
+    }
+    if (!targetInv && payment.referenceNumber) {
+      const refLower = payment.referenceNumber.trim().toLowerCase();
+      targetInv = activeInvoices.find(({ inv }) => {
+        const invNo = (inv.invoiceNumber || "").trim().toLowerCase();
+        return invNo && (refLower === invNo || refLower === `auto-${invNo}`);
+      })?.inv;
+    }
+    if (!targetInv && payment.notes) {
+      const noteMatches = activeInvoices.filter(({ inv }) => isPaymentLinkedToInvoice(payment, inv));
+      if (noteMatches.length === 1) {
+        targetInv = noteMatches[0].inv;
+      }
+    }
+
+    if (targetInv) {
+      const currentPaid = paidById.get(targetInv.id) || 0;
+      const outstanding = Math.max(0, (Number(targetInv.totalAmount) || 0) - currentPaid);
+      if (outstanding > 0) {
+        const alloc = Math.min(entry.remaining, outstanding);
+        paidById.set(targetInv.id, currentPaid + alloc);
+        entry.remaining = Math.max(0, entry.remaining - alloc);
+      }
+    }
+  }
+
+  // Pass 2: Oldest-first FIFO allocation for remaining / unlinked / advance payments
+  const fifoInvoices = [...activeInvoices].sort((a, b) => {
+    const timeA = new Date(a.inv.date || 0).getTime() || 0;
+    const timeB = new Date(b.inv.date || 0).getTime() || 0;
+    return timeA !== timeB ? timeA - timeB : a.idx - b.idx;
+  });
+
+  for (const entry of customerPayments) {
+    if (entry.remaining <= 0.001) continue;
+    for (const { inv } of fifoInvoices) {
+      if (entry.remaining <= 0.001) break;
+      const currentPaid = paidById.get(inv.id) || 0;
+      const outstanding = Math.max(0, (Number(inv.totalAmount) || 0) - currentPaid);
+      if (outstanding > 0) {
+        const alloc = Math.min(entry.remaining, outstanding);
+        paidById.set(inv.id, currentPaid + alloc);
+        entry.remaining = Math.max(0, entry.remaining - alloc);
+      }
+    }
+  }
+
+  return saleInvoices.map((inv) => {
+    if (inv.customerId !== customerId) return inv;
+    if (!isActiveSaleInvoice(inv)) {
+      return {
+        ...inv,
+        paidAmount: 0,
+      };
+    }
+
+    const total = Number(inv.totalAmount) || 0;
+    const rawPaid = paidById.get(inv.id) || 0;
+    const roundedPaid = Math.round(rawPaid * 100) / 100;
+
+    if (total > 0 && roundedPaid >= total - 0.01) {
+      return {
+        ...inv,
+        paidAmount: total,
+        status: "Paid" as const,
+      };
+    }
+    if (roundedPaid > 0) {
+      return {
+        ...inv,
+        paidAmount: roundedPaid,
+        status: "Partial" as const,
+      };
+    }
+    return {
+      ...inv,
+      paidAmount: 0,
+      status: "Posted" as const,
+    };
+  });
+}
+
+/**
+ * Reconciles sale invoices across every customer present in saleInvoices or payments.
+ */
+export function reconcileAllCustomerInvoices(
+  saleInvoices: SaleInvoice[],
+  payments: Payment[]
+): SaleInvoice[] {
+  if (!Array.isArray(saleInvoices) || saleInvoices.length === 0) return saleInvoices || [];
+  const customerIds = new Set<string>();
+  saleInvoices.forEach((inv) => {
+    if (inv.customerId) customerIds.add(inv.customerId);
+  });
+  let result = saleInvoices;
+  customerIds.forEach((cid) => {
+    result = reconcileCustomerInvoices(cid, result, payments || []);
+  });
+  return result;
+}
+
+/**
+ * Deterministically reconciles all purchase bills for a single vendor against outward payments (oldest-first FIFO).
+ */
+export function reconcileVendorBills(
+  vendorId: string,
+  purchaseBills: PurchaseBill[],
+  payments: Payment[]
+): PurchaseBill[] {
+  if (!vendorId || !Array.isArray(purchaseBills)) return purchaseBills || [];
+
+  const vendorBills = purchaseBills
+    .map((b, idx) => ({ b, idx }))
+    .filter(({ b }) => b.vendorId === vendorId)
+    .sort((a, b) => {
+      const timeA = new Date(a.b.date || 0).getTime() || 0;
+      const timeB = new Date(b.b.date || 0).getTime() || 0;
+      return timeA !== timeB ? timeA - timeB : a.idx - b.idx;
+    });
+
+  const paidById = new Map<string, number>();
+  vendorBills.forEach(({ b }) => paidById.set(b.id, 0));
+
+  const vendorPayments = (payments || [])
+    .map((p, idx) => ({ p, idx }))
+    .filter(({ p }) => p.vendorId === vendorId && (p.type === "Outward" || !p.type) && (Number(p.amount) || 0) > 0)
+    .sort((a, b) => {
+      const timeA = new Date(a.p.date || 0).getTime() || 0;
+      const timeB = new Date(b.p.date || 0).getTime() || 0;
+      return timeA !== timeB ? timeA - timeB : a.idx - b.idx;
+    });
+
+  for (const { p } of vendorPayments) {
+    let cashRemaining = Math.max(0, Number(p.amount) || 0);
+    for (const { b } of vendorBills) {
+      if (cashRemaining <= 0.001) break;
+      const currentPaid = paidById.get(b.id) || 0;
+      const outstanding = Math.max(0, (Number(b.totalAmount) || 0) - currentPaid);
+      if (outstanding > 0) {
+        const alloc = Math.min(cashRemaining, outstanding);
+        paidById.set(b.id, currentPaid + alloc);
+        cashRemaining = Math.max(0, cashRemaining - alloc);
+      }
+    }
+  }
+
+  return purchaseBills.map((b) => {
+    if (b.vendorId !== vendorId) return b;
+    const total = Number(b.totalAmount) || 0;
+    const roundedPaid = Math.round((paidById.get(b.id) || 0) * 100) / 100;
+
+    if (total > 0 && roundedPaid >= total - 0.01) {
+      return { ...b, paidAmount: total, status: "Paid" as const };
+    }
+    if (roundedPaid > 0) {
+      return { ...b, paidAmount: roundedPaid, status: "Partially Paid" as const };
+    }
+    return { ...b, paidAmount: 0, status: "Unpaid" as const };
+  });
+}
+
+/**
  * Calculates a vendor's outstanding balance
  * Opening Balance (Credit) + Total Purchase Bills (Debit to expense, Credit to payable) - Total Payments (Debit to payable, Credit to bank)
  */
@@ -34,9 +284,9 @@ export function getVendorOutstanding(vendorId: string, state: ERPState): number 
     .filter((b) => b.vendorId === vendorId)
     .reduce((sum, b) => sum + b.totalAmount, 0);
 
-  // Total payments to this vendor
-  const paymentsTotal = state.payments
-    .filter((p) => p.vendorId === vendorId)
+  // Total outward payments to this vendor
+  const paymentsTotal = (state.payments || [])
+    .filter((p) => p.vendorId === vendorId && (p.type === "Outward" || !p.type))
     .reduce((sum, p) => sum + p.amount, 0);
 
   return Math.max(0, opening + billsTotal - paymentsTotal);
@@ -44,7 +294,7 @@ export function getVendorOutstanding(vendorId: string, state: ERPState): number 
 
 /**
  * Calculates a customer's accounts receivable balance
- * Opening Balance (Debit) + Total Sale Invoices - Payments Received (if we track customer receipts, otherwise just total invoices)
+ * Opening Balance (Debit) + Total Active Sale Invoices (excluding Draft, Cancelled, Returned) - Inbound Payments Received
  */
 export function getCustomerOutstanding(customerId: string, state: ERPState): number {
   const customer = state.parties.find((p) => p.id === customerId);
@@ -52,14 +302,14 @@ export function getCustomerOutstanding(customerId: string, state: ERPState): num
 
   const opening = customer.openingBalance;
 
-  // Total invoices (excluding Draft)
-  const invoicesTotal = state.saleInvoices
-    .filter((inv) => inv.customerId === customerId && inv.status !== "Draft")
+  // Total active invoices (excluding Draft, Cancelled, and Returned)
+  const invoicesTotal = (state.saleInvoices || [])
+    .filter((inv) => inv.customerId === customerId && isActiveSaleInvoice(inv))
     .reduce((sum, inv) => sum + inv.totalAmount, 0);
 
-  // Total payments received from this customer
+  // Total inbound payments received from this customer
   const paymentsReceivedTotal = (state.payments || [])
-    .filter((p) => p.customerId === customerId)
+    .filter((p) => p.customerId === customerId && (p.type === "Inbound" || !p.type))
     .reduce((sum, p) => sum + p.amount, 0);
 
   return Math.max(0, opening + invoicesTotal - paymentsReceivedTotal);

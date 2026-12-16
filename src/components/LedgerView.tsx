@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import { ERPState, LedgerEntry, FactoryExpense } from "../types";
-import { formatINR, formatDate } from "../utils";
+import { formatINR, formatDate, reconcileCustomerInvoices, reconcileVendorBills } from "../utils";
 import { Landmark, Search, Layers, Columns, Trash2 } from "lucide-react";
 
 interface LedgerViewProps {
@@ -112,78 +112,11 @@ export default function LedgerView({ state, onUpdateState, prefillSearchTerm, cl
     let updatedBills = state.purchaseBills;
 
     if (matchingPayment?.customerId) {
-      const customerId = matchingPayment.customerId;
-      const otherCustomerPayments = updatedPayments
-        .filter((p) => p.customerId === customerId)
-        .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-
-      const otherInvoices = state.saleInvoices.filter((inv) => inv.customerId !== customerId);
-      const customerInvoicesToAllocate = state.saleInvoices
-        .filter((inv) => inv.customerId === customerId)
-        .map((inv) => {
-          if (inv.status === "Draft") return inv;
-          return { ...inv, paidAmount: 0, status: "Posted" as const };
-        })
-        .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-
-      otherCustomerPayments.forEach((pay) => {
-        let cashRemaining = pay.amount;
-        for (let i = 0; i < customerInvoicesToAllocate.length; i++) {
-          const inv = customerInvoicesToAllocate[i];
-          if (inv.status === "Draft") continue;
-          const invPaidAmount = inv.paidAmount || 0;
-          const invOutstanding = inv.totalAmount - invPaidAmount;
-          if (invOutstanding > 0 && cashRemaining > 0) {
-            if (cashRemaining >= invOutstanding) {
-              cashRemaining -= invOutstanding;
-              inv.paidAmount = inv.totalAmount;
-              inv.status = "Paid";
-            } else {
-              inv.paidAmount = invPaidAmount + cashRemaining;
-              cashRemaining = 0;
-              inv.status = "Partial";
-            }
-          }
-        }
-      });
-      updatedInvoices = [...otherInvoices, ...customerInvoicesToAllocate];
+      updatedInvoices = reconcileCustomerInvoices(matchingPayment.customerId, state.saleInvoices, updatedPayments);
     }
 
     if (matchingPayment?.vendorId) {
-      const vendorId = matchingPayment.vendorId;
-      const otherVendorPayments = updatedPayments
-        .filter((p) => p.vendorId === vendorId)
-        .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-
-      const otherBills = state.purchaseBills.filter((b) => b.vendorId !== vendorId);
-      const vendorBillsToAllocate = state.purchaseBills
-        .filter((b) => b.vendorId === vendorId)
-        .map((b) => ({
-          ...b,
-          paidAmount: 0,
-          status: "Unpaid" as "Unpaid" | "Partially Paid" | "Paid",
-        }))
-        .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
-
-      otherVendorPayments.forEach((pay) => {
-        let cashRemaining = pay.amount;
-        for (let i = 0; i < vendorBillsToAllocate.length; i++) {
-          const b = vendorBillsToAllocate[i];
-          const billOutstanding = b.totalAmount - b.paidAmount;
-          if (billOutstanding > 0 && cashRemaining > 0) {
-            if (cashRemaining >= billOutstanding) {
-              cashRemaining -= billOutstanding;
-              b.paidAmount = b.totalAmount;
-              b.status = "Paid";
-            } else {
-              b.paidAmount += cashRemaining;
-              cashRemaining = 0;
-              b.status = "Partially Paid";
-            }
-          }
-        }
-      });
-      updatedBills = [...otherBills, ...vendorBillsToAllocate];
+      updatedBills = reconcileVendorBills(matchingPayment.vendorId, state.purchaseBills, updatedPayments);
     }
 
     // Always recalculate Factory Expenses to reopen bills if payment/ledger entry was deleted

@@ -30,6 +30,7 @@ import FactoryExpensesView from "./components/FactoryExpensesView";
 import DataBackupView from "./components/DataBackupView";
 import AuditLogView from "./components/AuditLogView";
 import { recordStateWithAudit } from "./utils/auditLogger";
+import { reconcileAllCustomerInvoices } from "./utils";
 import { loadStateFromFirestore, saveStateToFirestore, subscribeToStateChanges } from "./firebase";
 import { loadStateFromSupabase, saveStateToSupabase, subscribeToSupabaseChanges } from "./lib/supabase";
 import { Sparkles, X, CloudLightning, AlertTriangle, CheckCircle, RefreshCw, Loader2, Database, Search, Plus, Calendar, Clock, Bell, ChevronRight, Check, Settings, Menu } from "lucide-react";
@@ -77,6 +78,9 @@ const sanitizeState = (s: ERPState): ERPState => {
   });
   const cleanSalesAssignees = Array.from(assigneeMap.values());
 
+  const dedupedInvoices = deduplicateById(s.saleInvoices || INITIAL_ERP_STATE.saleInvoices || []);
+  const dedupedPayments = deduplicateById(s.payments || INITIAL_ERP_STATE.payments || []);
+
   const merged: ERPState = {
     parties: deduplicateById(s.parties || INITIAL_ERP_STATE.parties || []),
     items: deduplicateById(s.items || INITIAL_ERP_STATE.items || []),
@@ -84,8 +88,8 @@ const sanitizeState = (s: ERPState): ERPState => {
     purchaseReturns: deduplicateById(s.purchaseReturns || INITIAL_ERP_STATE.purchaseReturns || []),
     goodsReceipts: deduplicateById(s.goodsReceipts || INITIAL_ERP_STATE.goodsReceipts || []),
     purchaseBills: deduplicateById(s.purchaseBills || INITIAL_ERP_STATE.purchaseBills || []),
-    saleInvoices: deduplicateById(s.saleInvoices || INITIAL_ERP_STATE.saleInvoices || []),
-    payments: deduplicateById(s.payments || INITIAL_ERP_STATE.payments || []),
+    saleInvoices: reconcileAllCustomerInvoices(dedupedInvoices, dedupedPayments),
+    payments: dedupedPayments,
     stockMovements: deduplicateById(s.stockMovements || INITIAL_ERP_STATE.stockMovements || []),
     ledger: deduplicateById(s.ledger || INITIAL_ERP_STATE.ledger || []),
     teamMembers: deduplicateById(s.teamMembers || INITIAL_ERP_STATE.teamMembers || []),
